@@ -280,7 +280,14 @@ app.post('/api/send-message', auth, async (req, res) => {
     const numBR = (numClean.length === 10 || numClean.length === 11) ? ('55' + numClean) : numClean;
     const numId = await inst.client.getNumberId(numBR);
     if (numId == null) return res.status(404).json({ error: 'Numero nao encontrado no WhatsApp' });
-    await inst.client.sendMessage(numId._serialized, message);
+    // Opcional: "qr" = texto (ex: Pix copia e cola) que vira imagem de QR Code, enviada com "message" de legenda
+    if (req.body.qr) {
+      const dataUrl = await qrcode.toDataURL(String(req.body.qr), { width: 480, margin: 2 });
+      const media = new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png');
+      await inst.client.sendMessage(numId._serialized, media, { caption: message });
+    } else {
+      await inst.client.sendMessage(numId._serialized, message);
+    }
     res.json({ ok: true });
   } catch(e) {
     res.status(500).json({ error: e.message });
