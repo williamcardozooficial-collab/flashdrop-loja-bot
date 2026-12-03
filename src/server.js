@@ -68,6 +68,13 @@ async function safeDestroy(client) {
   try { await client.destroy(); } catch (e) { /* ja pode estar fechado */ }
 }
 
+function removerTravaChrome(lojaId) {
+  const pasta = path.join(WWEBJS_AUTH_PATH, `session-loja_${lojaId}`);
+  ['SingletonLock', 'SingletonSocket', 'SingletonCookie'].forEach(nome => {
+    try { fs.rmSync(path.join(pasta, nome), { force: true }); } catch (e) { console.error(`[LOJA BOT] Nao foi possivel apagar ${nome} da loja ${lojaId}:`, e.message); }
+  });
+}
+
 // --- Inicia (ou reinicia) o client WhatsApp de uma loja ---
 async function startClient(lojaId) {
   const inst = getInstance(lojaId);
@@ -82,6 +89,12 @@ async function startClient(lojaId) {
   inst.status = 'loading';
   inst.qrCode = null;
   inst.phone = null;
+
+  // Trava velha do Chrome: quando o container reinicia, o perfil da loja salvo no Volume fica com
+  // SingletonLock/Socket/Cookie apontando pro container antigo e o Chrome se recusa a abrir
+  // ("The profile appears to be in use by another Chromium process") - o QR some e a loja nunca conecta.
+  // Aqui so existe um Chrome por loja e o antigo ja foi fechado acima, entao e seguro apagar a trava.
+  removerTravaChrome(lojaId);
 
   const client = new Client({
     authStrategy: new LocalAuth({ clientId: `loja_${lojaId}`, dataPath: WWEBJS_AUTH_PATH }),
