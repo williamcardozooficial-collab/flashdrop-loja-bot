@@ -145,9 +145,25 @@ async function startClient(lojaId) {
   });
 
   // ---- Atendente do cardapio: cliente mandou mensagem -> backend decide as respostas ----
+  // Cliente respondeu SAIR (rodape das mensagens automaticas): marca "nao enviar" no cadastro dele, com ou sem atendente
+  const ehSair = (t) => /^\s*\*?\s*sair\s*\*?\s*[.!]*\s*$/i.test(String(t || ''));
+  client.on('message', async (msg) => {
+    try {
+      if (!isCurrent() || !msg || msg.fromMe || msg.type !== 'chat' || !ehSair(msg.body)) return;
+      const de = String(msg.from || '');
+      if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return;
+      const quando = (parseInt(msg.timestamp, 10) || 0) * 1000;
+      if (!quando || Date.now() - quando > 10 * 60 * 1000) return;
+      const phone = await numeroReal(client, de); if (!phone) return;
+      const r = await fetch(BACKEND_URL + '/msg-clientes/sair', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
+      const j = await r.json().catch(() => ({}));
+      if (j && j.marcados > 0) { const env = await client.sendMessage(de, '✅ Pronto! Você não vai mais receber nossas mensagens automáticas.'); marcarEnviada(inst, env); }
+    } catch (e) { console.error(`[LOJA BOT] SAIR loja ${lojaId}:`, e.message); }
+  });
   client.on('message', (msg) => {
     try {
       if (!isCurrent() || !inst.atendente || !msg || msg.fromMe) return;
+      if (msg.type === 'chat' && ehSair(msg.body)) return; // SAIR e tratado acima, o atendente nao responde
       const de = String(msg.from || '');
       if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return; // so conversa privada (sem grupo/status)
       // Mensagem antiga (chegou enquanto o robo estava dormindo/desligado ou antes de ligar o atendente): ignora
