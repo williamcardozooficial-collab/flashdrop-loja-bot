@@ -1,5 +1,5 @@
 const express = require('express');
-const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia, Location } = require('whatsapp-web.js');
 const qrcode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
@@ -205,6 +205,14 @@ async function startClient(lojaId) {
         enviada = await client.sendMessage(de, new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png'), { caption: resp.texto || '' });
       } else enviada = await client.sendMessage(de, resp.texto);
       marcarEnviada(inst, enviada);
+      if (resp.loc && isFinite(parseFloat(resp.loc.lat)) && isFinite(parseFloat(resp.loc.lng))) {
+        // Pin no mapa (endereco digitado pelo cliente, pra ele conferir)
+        try {
+          await new Promise((ok) => setTimeout(ok, 500));
+          const pin = await client.sendMessage(de, new Location(parseFloat(resp.loc.lat), parseFloat(resp.loc.lng), { name: String(resp.loc.nome || 'Endereço de entrega').slice(0, 80) }));
+          marcarEnviada(inst, pin);
+        } catch (e) { console.error(`[LOJA BOT] pin loja ${lojaId}:`, e.message); }
+      }
       hist.push(Date.now());
       await new Promise((ok) => setTimeout(ok, 700));
     }
