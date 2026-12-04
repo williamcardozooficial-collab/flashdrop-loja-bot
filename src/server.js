@@ -158,6 +158,7 @@ async function startClient(lojaId) {
       const phone = await numeroReal(client, de); if (!phone) return;
       const r = await fetch(BACKEND_URL + '/msg-clientes/sair', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
       const j = await r.json().catch(() => ({}));
+      if (j && j.resposta) { const env = await client.sendMessage(de, j.resposta); marcarEnviada(inst, env); return; } // estava no meio de um pedido: cancelou
       if (j && j.marcados > 0) { const env = await client.sendMessage(de, '✅ Pronto! Você não vai mais receber nossas mensagens automáticas.'); marcarEnviada(inst, env); }
     } catch (e) { console.error(`[LOJA BOT] SAIR loja ${lojaId}:`, e.message); }
   });
