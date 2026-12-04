@@ -175,6 +175,7 @@ async function startClient(lojaId) {
   client.on('message', (msg) => {
     try {
       if (!isCurrent() || !inst.atendente || !msg || msg.fromMe) return;
+      if (!ehMensagemDoCliente(msg)) return; // aviso do WhatsApp (codigo de seguranca mudou etc.): ignora
       if (msg.type === 'chat' && ehSair(msg.body)) return; // SAIR e tratado acima, o atendente nao responde
       const de = String(msg.from || '');
       if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return; // so conversa privada (sem grupo/status)
@@ -454,8 +455,11 @@ function marcarEnviada(inst, m) {
 // Essas ficam acordadas (lendo mensagens); as outras voltam ao normal (hibernam quando ociosas).
 // Robo acordou / loja abriu: responde quem mandou mensagem desde que a loja abriu (a ultima de cada cliente, uma vez so).
 // O que veio antes da loja abrir fica sem resposta.
+// So mensagem que o CLIENTE escreveu/mandou. Avisos automaticos do WhatsApp ("o codigo de seguranca mudou",
+// chamada perdida, mensagem apagada, grupo...) chegam como mensagem e NAO podem acordar o robo.
+const TIPOS_CLIENTE = ['chat', 'location', 'image', 'video', 'audio', 'ptt', 'document', 'sticker'];
+function ehMensagemDoCliente(m) { return !!m && !m.fromMe && TIPOS_CLIENTE.indexOf(m.type) !== -1 && !m.isStatus && (m.type !== 'chat' || String(m.body || '').trim().length > 0); }
 async function atenderPendentes(lojaId) {
-  if (!process.env.ATEND_PENDENTES_ON) return; // DESLIGADO: estava mandando mensagem pra cliente que nao chamou (investigando)
   const inst = instances[lojaId]; if (!inst || !inst.client || inst.status !== 'connected' || !inst.atendente || !inst.atenderMensagem) return;
   const desde = inst.atendDesde || inst.atendLigadoEm || Date.now();
   const limite = Math.max(desde, Date.now() - 3 * 60 * 60 * 1000); // nunca mais de 3h pra tras
@@ -466,7 +470,7 @@ async function atenderPendentes(lojaId) {
     try {
       const de = chat.id && chat.id._serialized; if (!de || !(de.endsWith('@c.us') || de.endsWith('@lid'))) continue;
       const msgs = await chat.fetchMessages({ limit: 6 });
-      const doCliente = msgs.filter((m) => !m.fromMe && (parseInt(m.timestamp, 10) || 0) * 1000 >= limite - 5000);
+      const doCliente = msgs.filter((m) => ehMensagemDoCliente(m) && (parseInt(m.timestamp, 10) || 0) * 1000 >= limite - 5000);
       if (!doCliente.length) continue;
       const ultima = doCliente[doCliente.length - 1];
       if (!ultima.fromMe && msgs[msgs.length - 1] && msgs[msgs.length - 1].fromMe) continue; // a loja ja respondeu depois
