@@ -165,9 +165,10 @@ async function startClient(lojaId) {
   });
   async function atenderMensagem(msg, de) {
     if (!isCurrent() || !inst.atendente) return;
-    let phone = de.split('@')[0];
     let nomeContato = '';
-    try { const ct = await msg.getContact(); if (ct && ct.number) phone = ct.number; nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
+    try { const ct = await msg.getContact(); nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
+    const phone = await numeroReal(client, de);
+    if (!phone) { console.error(`[LOJA BOT] atendente loja ${lojaId}: nao achei o numero real de ${de}`); return; }
     const corpo = { lojaId, phone, chatId: de, nomeContato, tipo: msg.type === 'location' ? 'location' : (msg.type === 'chat' ? 'chat' : msg.type), texto: msg.type === 'chat' ? (msg.body || '') : '' };
     if (msg.type === 'location' && msg.location) { corpo.lat = msg.location.latitude; corpo.lng = msg.location.longitude; }
     const r = await fetch(BACKEND_URL + '/atendente/mensagem', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify(corpo) });
@@ -201,8 +202,8 @@ async function startClient(lojaId) {
       if (id && inst.enviadasPeloRobo.has(id)) return;
       const para = String(msg.to || '');
       if (!(para.endsWith('@c.us') || para.endsWith('@lid'))) return;
-      let phone = para.split('@')[0];
-      try { const chat = await msg.getChat(); const ct = chat && await chat.getContact(); if (ct && ct.number) phone = ct.number; } catch (eC) {}
+      const phone = await numeroReal(client, para);
+      if (!phone) return;
       await fetch(BACKEND_URL + '/atendente/loja-respondeu', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
     } catch (e) { console.error(`[LOJA BOT] loja respondeu ${lojaId}:`, e.message); }
   });
@@ -378,6 +379,25 @@ app.post('/api/send-message', auth, async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// Numero de telefone de verdade de uma conversa. O WhatsApp esconde o numero de alguns contatos e usa um
+// "codigo interno" (@lid) no lugar: aqui pedimos ao WhatsApp o numero real ligado a esse codigo.
+async function numeroReal(client, chatId) {
+  const id = String(chatId || '');
+  if (id.endsWith('@c.us')) return id.split('@')[0];
+  try {
+    if (typeof client.getContactLidAndPhone === 'function') {
+      const r = await Promise.race([client.getContactLidAndPhone([id]), new Promise((ok) => setTimeout(() => ok(null), 8000))]);
+      const pn = r && r[0] && r[0].pn;
+      if (pn) return String(pn).split('@')[0];
+    }
+  } catch (e) {}
+  try {
+    const ct = await client.getContactById(id);
+    if (ct && ct.number && ct.id && ct.id.server !== 'lid') return String(ct.number);
+  } catch (e) {}
+  return null;
+}
 
 function marcarEnviada(inst, m) {
   try {
