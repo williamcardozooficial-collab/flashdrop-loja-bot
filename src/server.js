@@ -146,6 +146,16 @@ async function startClient(lojaId) {
   });
 
   // ---- Atendente do cardapio: cliente mandou mensagem -> backend decide as respostas ----
+  // Cliente mandou foto/PDF (comprovante do Pix): avisa o sistema pra marcar no pedido
+  client.on('message', async (msg) => {
+    try {
+      if (!isCurrent() || !msg || msg.fromMe || !msg.hasMedia || ['image', 'document'].indexOf(msg.type) === -1) return;
+      const de = String(msg.from || ''); if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return;
+      const quando = (parseInt(msg.timestamp, 10) || 0) * 1000; if (!quando || Date.now() - quando > 30 * 60 * 1000) return;
+      const phone = await numeroReal(client, de); if (!phone) return;
+      await fetch(BACKEND_URL + '/atendente/comprovante', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
+    } catch (e) { console.error(`[LOJA BOT] comprovante loja ${lojaId}:`, e.message); }
+  });
   // Cliente respondeu SAIR (rodape das mensagens automaticas): marca "nao enviar" no cadastro dele, com ou sem atendente
   const ehSair = (t) => /^\s*\*?\s*sair\s*\*?\s*[.!]*\s*$/i.test(String(t || ''));
   client.on('message', async (msg) => {
