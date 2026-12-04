@@ -140,6 +140,7 @@ async function startClient(lojaId) {
     inst.lastActivity = Date.now();
     inst.atendProntoEm = Date.now();
     console.log(`[LOJA BOT] Loja ${lojaId} conectada - ${inst.phone}`);
+    if (inst.atendente) setTimeout(() => atenderPendentes(lojaId).catch(() => {}), 4000);
     const waiters = inst.waiters.splice(0, inst.waiters.length);
     waiters.forEach(w => w.resolve());
   });
@@ -168,17 +169,22 @@ async function startClient(lojaId) {
       if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return; // so conversa privada (sem grupo/status)
       // Mensagem antiga (chegou enquanto o robo estava dormindo/desligado ou antes de ligar o atendente): ignora
       const quando = (parseInt(msg.timestamp, 10) || 0) * 1000;
-      const desde = Math.max(inst.atendProntoEm || 0, inst.atendLigadoEm || 0);
+      // So o que chegou com o robo ja pronto; o que chegou antes (desde a loja abrir) quem responde e o atenderPendentes
+      const desde = Math.max(inst.atendProntoEm || 0, inst.atendDesde || inst.atendLigadoEm || 0);
       if (!quando || quando < desde - 5000 || Date.now() - quando > 2 * 60 * 1000) return;
       const id = msg.id && msg.id._serialized;
       if (id) { if (inst.atendVistas.has(id)) return; inst.atendVistas.add(id); if (inst.atendVistas.size > 2000) inst.atendVistas = new Set([...inst.atendVistas].slice(-500)); }
-      // Uma de cada vez por conversa
-      const anterior = inst.atendFila[de] || Promise.resolve();
-      const atual = anterior.then(() => atenderMensagem(msg, de)).catch((e) => console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message));
-      inst.atendFila[de] = atual;
-      atual.finally(() => { if (inst.atendFila[de] === atual) delete inst.atendFila[de]; });
+      enfileirar(msg, de);
     } catch (e) { console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message); }
   });
+  // Uma de cada vez por conversa
+  function enfileirar(msg, de) {
+    const anterior = inst.atendFila[de] || Promise.resolve();
+    const atual = anterior.then(() => atenderMensagem(msg, de)).catch((e) => console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message));
+    inst.atendFila[de] = atual;
+    atual.finally(() => { if (inst.atendFila[de] === atual) delete inst.atendFila[de]; });
+  }
+  inst.atenderMensagem = enfileirar;
   async function atenderMensagem(msg, de) {
     if (!isCurrent() || !inst.atendente) return;
     // Freio de seguranca (contra loop, ex: dois robos conversando): no maximo 40 mensagens do robo por conversa a
@@ -435,17 +441,46 @@ function marcarEnviada(inst, m) {
 
 // Atendente: a cada minuto pergunta ao backend quais lojas estao com o atendente ligado e online.
 // Essas ficam acordadas (lendo mensagens); as outras voltam ao normal (hibernam quando ociosas).
+// Robo acordou / loja abriu: responde quem mandou mensagem desde que a loja abriu (a ultima de cada cliente, uma vez so).
+// O que veio antes da loja abrir fica sem resposta.
+async function atenderPendentes(lojaId) {
+  const inst = instances[lojaId]; if (!inst || !inst.client || inst.status !== 'connected' || !inst.atendente || !inst.atenderMensagem) return;
+  const desde = inst.atendDesde || inst.atendLigadoEm || Date.now();
+  const limite = Math.max(desde, Date.now() - 3 * 60 * 60 * 1000); // nunca mais de 3h pra tras
+  let chats = [];
+  try { chats = await Promise.race([inst.client.getChats(), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 20000))]); } catch (e) { console.error(`[LOJA BOT] pendentes loja ${lojaId}:`, e.message); return; }
+  const alvo = chats.filter((c) => !c.isGroup && c.unreadCount > 0 && (parseInt(c.timestamp, 10) || 0) * 1000 >= limite - 5000).slice(0, 30);
+  for (const chat of alvo) {
+    try {
+      const de = chat.id && chat.id._serialized; if (!de || !(de.endsWith('@c.us') || de.endsWith('@lid'))) continue;
+      const msgs = await chat.fetchMessages({ limit: 6 });
+      const doCliente = msgs.filter((m) => !m.fromMe && (parseInt(m.timestamp, 10) || 0) * 1000 >= limite - 5000);
+      if (!doCliente.length) continue;
+      const ultima = doCliente[doCliente.length - 1];
+      if (!ultima.fromMe && msgs[msgs.length - 1] && msgs[msgs.length - 1].fromMe) continue; // a loja ja respondeu depois
+      let jaVista = false;
+      doCliente.forEach((m) => { const id = m.id && m.id._serialized; if (id) { if (m === ultima && inst.atendVistas.has(id)) jaVista = true; inst.atendVistas.add(id); } });
+      if (jaVista) continue;
+      console.log(`[LOJA BOT] loja ${lojaId}: respondendo mensagem que chegou com a loja aberta (${de})`);
+      inst.atenderMensagem(ultima, de);
+    } catch (e) { console.error(`[LOJA BOT] pendentes loja ${lojaId}:`, e.message); }
+  }
+}
+
 async function sincronizarAtendente() {
   try {
     const r = await fetch(BACKEND_URL + '/atendente/lojas-ativas', { headers: { 'x-bot-secret': BOT_SECRET } });
     if (!r.ok) return;
-    const lista = new Set(((await r.json()).lojas || []).map(String));
+    const dados = await r.json();
+    const lista = new Set((dados.lojas || []).map(String)); const desdeMap = dados.desde || {};
     Object.keys(instances).forEach((id) => { if (!lista.has(id)) instances[id].atendente = false; });
     for (const lojaId of lista) {
       const inst = getInstance(lojaId);
-      if (!inst.atendente) inst.atendLigadoEm = Date.now();
+      const novo = !inst.atendente;
+      if (novo) inst.atendLigadoEm = Date.now();
+      inst.atendDesde = parseInt(desdeMap[lojaId], 10) || inst.atendLigadoEm;
       inst.atendente = true;
-      if (inst.status === 'connected') { inst.lastActivity = Date.now(); continue; }
+      if (inst.status === 'connected') { inst.lastActivity = Date.now(); if (novo) atenderPendentes(lojaId).catch(() => {}); continue; }
       if (inst.status === 'loading' || inst.status === 'qr' || inst.wakingPromise) continue;
       // Sessao salva em disco (ex: depois de reiniciar o container): acorda sem pedir QR
       const temSessao = fs.existsSync(path.join(WWEBJS_AUTH_PATH, `session-loja_${lojaId}`));
