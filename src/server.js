@@ -455,6 +455,7 @@ function marcarEnviada(inst, m) {
 // Robo acordou / loja abriu: responde quem mandou mensagem desde que a loja abriu (a ultima de cada cliente, uma vez so).
 // O que veio antes da loja abrir fica sem resposta.
 async function atenderPendentes(lojaId) {
+  if (!process.env.ATEND_PENDENTES_ON) return; // DESLIGADO: estava mandando mensagem pra cliente que nao chamou (investigando)
   const inst = instances[lojaId]; if (!inst || !inst.client || inst.status !== 'connected' || !inst.atendente || !inst.atenderMensagem) return;
   const desde = inst.atendDesde || inst.atendLigadoEm || Date.now();
   const limite = Math.max(desde, Date.now() - 3 * 60 * 60 * 1000); // nunca mais de 3h pra tras
