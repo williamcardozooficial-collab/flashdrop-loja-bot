@@ -59,7 +59,11 @@ function getInstance(lojaId) {
       waiters: [],
       wakingPromise: null,
       atendente: false,
-      enviadasPeloRobo: new Set()
+      enviadasPeloRobo: new Set(),
+      atendProntoEm: 0,           // quando o atendente comecou a valer nessa conexao (ignora mensagens antigas)
+      atendVistas: new Set(),     // ids ja processados (o WhatsApp pode entregar a mesma mensagem 2x)
+      atendFila: {},              // uma conversa por vez (sem respostas embaralhadas/duplicadas)
+      atendEnvios: {}             // chat -> horarios dos envios (freio de seguranca)
     };
   }
   return instances[lojaId];
@@ -134,37 +138,59 @@ async function startClient(lojaId) {
     inst.qrCode = null;
     inst.phone = client.info?.wid?.user || null;
     inst.lastActivity = Date.now();
+    inst.atendProntoEm = Date.now();
     console.log(`[LOJA BOT] Loja ${lojaId} conectada - ${inst.phone}`);
     const waiters = inst.waiters.splice(0, inst.waiters.length);
     waiters.forEach(w => w.resolve());
   });
 
   // ---- Atendente do cardapio: cliente mandou mensagem -> backend decide as respostas ----
-  client.on('message', async (msg) => {
+  client.on('message', (msg) => {
     try {
       if (!isCurrent() || !inst.atendente || !msg || msg.fromMe) return;
       const de = String(msg.from || '');
       if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return; // so conversa privada (sem grupo/status)
-      let phone = de.split('@')[0];
-      let nomeContato = '';
-      try { const ct = await msg.getContact(); if (ct && ct.number) phone = ct.number; nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
-      const corpo = { lojaId, phone, chatId: de, nomeContato, tipo: msg.type === 'location' ? 'location' : (msg.type === 'chat' ? 'chat' : msg.type), texto: msg.type === 'chat' ? (msg.body || '') : '' };
-      if (msg.type === 'location' && msg.location) { corpo.lat = msg.location.latitude; corpo.lng = msg.location.longitude; }
-      const r = await fetch(BACKEND_URL + '/atendente/mensagem', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify(corpo) });
-      const j = await r.json().catch(() => ({}));
-      inst.lastActivity = Date.now();
-      for (const resp of (j.respostas || [])) {
-        if (!isCurrent()) break;
-        let enviada;
-        if (resp.qr) {
-          const dataUrl = await qrcode.toDataURL(String(resp.qr), { width: 480, margin: 2 });
-          enviada = await client.sendMessage(de, new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png'), { caption: resp.texto || '' });
-        } else enviada = await client.sendMessage(de, resp.texto);
-        marcarEnviada(inst, enviada);
-        await new Promise((ok) => setTimeout(ok, 700));
-      }
+      // Mensagem antiga (chegou enquanto o robo estava dormindo/desligado ou antes de ligar o atendente): ignora
+      const quando = (parseInt(msg.timestamp, 10) || 0) * 1000;
+      const desde = Math.max(inst.atendProntoEm || 0, inst.atendLigadoEm || 0);
+      if (!quando || quando < desde - 5000 || Date.now() - quando > 2 * 60 * 1000) return;
+      const id = msg.id && msg.id._serialized;
+      if (id) { if (inst.atendVistas.has(id)) return; inst.atendVistas.add(id); if (inst.atendVistas.size > 2000) inst.atendVistas = new Set([...inst.atendVistas].slice(-500)); }
+      // Uma de cada vez por conversa
+      const anterior = inst.atendFila[de] || Promise.resolve();
+      const atual = anterior.then(() => atenderMensagem(msg, de)).catch((e) => console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message));
+      inst.atendFila[de] = atual;
+      atual.finally(() => { if (inst.atendFila[de] === atual) delete inst.atendFila[de]; });
     } catch (e) { console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message); }
   });
+  async function atenderMensagem(msg, de) {
+    if (!isCurrent() || !inst.atendente) return;
+    let phone = de.split('@')[0];
+    let nomeContato = '';
+    try { const ct = await msg.getContact(); if (ct && ct.number) phone = ct.number; nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
+    const corpo = { lojaId, phone, chatId: de, nomeContato, tipo: msg.type === 'location' ? 'location' : (msg.type === 'chat' ? 'chat' : msg.type), texto: msg.type === 'chat' ? (msg.body || '') : '' };
+    if (msg.type === 'location' && msg.location) { corpo.lat = msg.location.latitude; corpo.lng = msg.location.longitude; }
+    const r = await fetch(BACKEND_URL + '/atendente/mensagem', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify(corpo) });
+    const j = await r.json().catch(() => ({}));
+    inst.lastActivity = Date.now();
+    const respostas = (j.respostas || []).slice(0, 5);
+    // Freio de seguranca: no maximo 12 mensagens por conversa a cada 2 minutos
+    const agora = Date.now();
+    const hist = (inst.atendEnvios[de] || []).filter((t) => agora - t < 2 * 60 * 1000);
+    if (hist.length + respostas.length > 12) { console.error(`[LOJA BOT] atendente loja ${lojaId}: freio de seguranca na conversa ${de}`); inst.atendEnvios[de] = hist; return; }
+    for (const resp of respostas) {
+      if (!isCurrent() || !inst.atendente) break;
+      let enviada;
+      if (resp.qr) {
+        const dataUrl = await qrcode.toDataURL(String(resp.qr), { width: 480, margin: 2 });
+        enviada = await client.sendMessage(de, new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png'), { caption: resp.texto || '' });
+      } else enviada = await client.sendMessage(de, resp.texto);
+      marcarEnviada(inst, enviada);
+      hist.push(Date.now());
+      await new Promise((ok) => setTimeout(ok, 700));
+    }
+    inst.atendEnvios[de] = hist;
+  }
   // Alguem da loja respondeu pelo celular (mensagem "minha" que o robo nao mandou): o atendente para nessa conversa
   client.on('message_create', async (msg) => {
     try {
@@ -371,6 +397,7 @@ async function sincronizarAtendente() {
     Object.keys(instances).forEach((id) => { if (!lista.has(id)) instances[id].atendente = false; });
     for (const lojaId of lista) {
       const inst = getInstance(lojaId);
+      if (!inst.atendente) inst.atendLigadoEm = Date.now();
       inst.atendente = true;
       if (inst.status === 'connected') { inst.lastActivity = Date.now(); continue; }
       if (inst.status === 'loading' || inst.status === 'qr' || inst.wakingPromise) continue;
