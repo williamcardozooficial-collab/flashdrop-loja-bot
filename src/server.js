@@ -165,6 +165,11 @@ async function startClient(lojaId) {
   });
   async function atenderMensagem(msg, de) {
     if (!isCurrent() || !inst.atendente) return;
+    // Freio de seguranca (contra loop, ex: dois robos conversando): no maximo 40 mensagens do robo por conversa a
+    // cada 2 minutos. Conferido ANTES de mandar ao backend, pra a conversa nao andar (nem cobrar) sem responder.
+    const agora0 = Date.now();
+    const hist0 = (inst.atendEnvios[de] || []).filter((t) => agora0 - t < 2 * 60 * 1000);
+    if (hist0.length >= 40) { console.error(`[LOJA BOT] atendente loja ${lojaId}: freio de seguranca na conversa ${de}`); inst.atendEnvios[de] = hist0; return; }
     let nomeContato = '';
     try { const ct = await msg.getContact(); nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
     const phone = await numeroReal(client, de);
@@ -175,10 +180,7 @@ async function startClient(lojaId) {
     const j = await r.json().catch(() => ({}));
     inst.lastActivity = Date.now();
     const respostas = (j.respostas || []).slice(0, 5);
-    // Freio de seguranca: no maximo 12 mensagens por conversa a cada 2 minutos
-    const agora = Date.now();
-    const hist = (inst.atendEnvios[de] || []).filter((t) => agora - t < 2 * 60 * 1000);
-    if (hist.length + respostas.length > 12) { console.error(`[LOJA BOT] atendente loja ${lojaId}: freio de seguranca na conversa ${de}`); inst.atendEnvios[de] = hist; return; }
+    const hist = (inst.atendEnvios[de] || []).filter((t) => Date.now() - t < 2 * 60 * 1000);
     for (const resp of respostas) {
       if (!isCurrent() || !inst.atendente) break;
       let enviada;
