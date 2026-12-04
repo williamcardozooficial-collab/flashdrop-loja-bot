@@ -26,6 +26,8 @@ app.use(express.static(path.join(__dirname, '../admin')));
 
 const PORT = process.env.PORT || 3001;
 const BOT_SECRET = process.env.BOT_SECRET || 'flashdrop-loja-bot-secret';
+// Atendente do cardapio (Premium do backend): o robo le as mensagens SO das lojas com o atendente ligado e online
+const BACKEND_URL = process.env.BACKEND_URL || 'https://flashdrop-backend-production.up.railway.app';
 
 // Tempo de inatividade (sem enviar mensagem) apos o qual uma loja "hiberna":
 // fecha o Chrome/Puppeteer daquela loja para liberar memoria, mas mantem a
@@ -55,7 +57,9 @@ function getInstance(lojaId) {
       phone: null,
       lastActivity: 0,
       waiters: [],
-      wakingPromise: null
+      wakingPromise: null,
+      atendente: false,
+      enviadasPeloRobo: new Set()
     };
   }
   return instances[lojaId];
@@ -133,6 +137,48 @@ async function startClient(lojaId) {
     console.log(`[LOJA BOT] Loja ${lojaId} conectada - ${inst.phone}`);
     const waiters = inst.waiters.splice(0, inst.waiters.length);
     waiters.forEach(w => w.resolve());
+  });
+
+  // ---- Atendente do cardapio: cliente mandou mensagem -> backend decide as respostas ----
+  client.on('message', async (msg) => {
+    try {
+      if (!isCurrent() || !inst.atendente || !msg || msg.fromMe) return;
+      const de = String(msg.from || '');
+      if (!(de.endsWith('@c.us') || de.endsWith('@lid'))) return; // so conversa privada (sem grupo/status)
+      let phone = de.split('@')[0];
+      let nomeContato = '';
+      try { const ct = await msg.getContact(); if (ct && ct.number) phone = ct.number; nomeContato = (ct && (ct.pushname || ct.name)) || ''; } catch (eC) {}
+      const corpo = { lojaId, phone, chatId: de, nomeContato, tipo: msg.type === 'location' ? 'location' : (msg.type === 'chat' ? 'chat' : msg.type), texto: msg.type === 'chat' ? (msg.body || '') : '' };
+      if (msg.type === 'location' && msg.location) { corpo.lat = msg.location.latitude; corpo.lng = msg.location.longitude; }
+      const r = await fetch(BACKEND_URL + '/atendente/mensagem', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify(corpo) });
+      const j = await r.json().catch(() => ({}));
+      inst.lastActivity = Date.now();
+      for (const resp of (j.respostas || [])) {
+        if (!isCurrent()) break;
+        let enviada;
+        if (resp.qr) {
+          const dataUrl = await qrcode.toDataURL(String(resp.qr), { width: 480, margin: 2 });
+          enviada = await client.sendMessage(de, new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png'), { caption: resp.texto || '' });
+        } else enviada = await client.sendMessage(de, resp.texto);
+        marcarEnviada(inst, enviada);
+        await new Promise((ok) => setTimeout(ok, 700));
+      }
+    } catch (e) { console.error(`[LOJA BOT] atendente loja ${lojaId}:`, e.message); }
+  });
+  // Alguem da loja respondeu pelo celular (mensagem "minha" que o robo nao mandou): o atendente para nessa conversa
+  client.on('message_create', async (msg) => {
+    try {
+      if (!isCurrent() || !inst.atendente || !msg || !msg.fromMe) return;
+      const id = msg.id && msg.id._serialized;
+      if (id && inst.enviadasPeloRobo.has(id)) return;
+      await new Promise((ok) => setTimeout(ok, 1500)); // da tempo do sendMessage do robo registrar o id
+      if (id && inst.enviadasPeloRobo.has(id)) return;
+      const para = String(msg.to || '');
+      if (!(para.endsWith('@c.us') || para.endsWith('@lid'))) return;
+      let phone = para.split('@')[0];
+      try { const chat = await msg.getChat(); const ct = chat && await chat.getContact(); if (ct && ct.number) phone = ct.number; } catch (eC) {}
+      await fetch(BACKEND_URL + '/atendente/loja-respondeu', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
+    } catch (e) { console.error(`[LOJA BOT] loja respondeu ${lojaId}:`, e.message); }
   });
 
   client.on('disconnected', async (reason) => {
@@ -297,15 +343,54 @@ app.post('/api/send-message', auth, async (req, res) => {
     if (req.body.qr) {
       const dataUrl = await qrcode.toDataURL(String(req.body.qr), { width: 480, margin: 2 });
       const media = new MessageMedia('image/png', dataUrl.split(',')[1], 'pix-qrcode.png');
-      await inst.client.sendMessage(numId._serialized, media, { caption: message });
+      marcarEnviada(inst, await inst.client.sendMessage(numId._serialized, media, { caption: message }));
     } else {
-      await inst.client.sendMessage(numId._serialized, message);
+      marcarEnviada(inst, await inst.client.sendMessage(numId._serialized, message));
     }
     res.json({ ok: true });
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
 });
+
+function marcarEnviada(inst, m) {
+  try {
+    const id = m && m.id && m.id._serialized; if (!id) return;
+    inst.enviadasPeloRobo.add(id);
+    if (inst.enviadasPeloRobo.size > 500) inst.enviadasPeloRobo = new Set([...inst.enviadasPeloRobo].slice(-200));
+  } catch (e) {}
+}
+
+// Atendente: a cada minuto pergunta ao backend quais lojas estao com o atendente ligado e online.
+// Essas ficam acordadas (lendo mensagens); as outras voltam ao normal (hibernam quando ociosas).
+async function sincronizarAtendente() {
+  try {
+    const r = await fetch(BACKEND_URL + '/atendente/lojas-ativas', { headers: { 'x-bot-secret': BOT_SECRET } });
+    if (!r.ok) return;
+    const lista = new Set(((await r.json()).lojas || []).map(String));
+    Object.keys(instances).forEach((id) => { if (!lista.has(id)) instances[id].atendente = false; });
+    for (const lojaId of lista) {
+      const inst = getInstance(lojaId);
+      inst.atendente = true;
+      if (inst.status === 'connected') { inst.lastActivity = Date.now(); continue; }
+      if (inst.status === 'loading' || inst.status === 'qr' || inst.wakingPromise) continue;
+      // Sessao salva em disco (ex: depois de reiniciar o container): acorda sem pedir QR
+      const temSessao = fs.existsSync(path.join(WWEBJS_AUTH_PATH, `session-loja_${lojaId}`));
+      if (inst.falhouAcordarAte && Date.now() < inst.falhouAcordarAte) continue;
+      if (inst.status === 'hibernated' || (inst.status === 'disconnected' && temSessao)) {
+        inst.status = 'hibernated';
+        ensureAwake(lojaId).catch(async (e) => {
+          console.error(`[LOJA BOT] atendente: nao acordou loja ${lojaId}:`, e.message);
+          // Sessao vencida (pediu QR) ou erro: fecha o Chrome pra nao ficar gastando memoria e espera 30 min pra tentar de novo
+          inst.falhouAcordarAte = Date.now() + 30 * 60 * 1000;
+          if (inst.status === 'qr' || inst.status === 'loading') { const c = inst.client; inst.client = null; inst.status = 'disconnected'; inst.qrCode = null; await safeDestroy(c); }
+        });
+      }
+    }
+  } catch (e) { console.error('[LOJA BOT] sincronizar atendente:', e.message); }
+}
+setTimeout(sincronizarAtendente, 20 * 1000);
+setInterval(sincronizarAtendente, 60 * 1000);
 
 // Health check
 app.get('/health', (req, res) => {
