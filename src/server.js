@@ -26,6 +26,7 @@ app.use(express.static(path.join(__dirname, '../admin')));
 
 const PORT = process.env.PORT || 3001;
 const BOT_SECRET = process.env.BOT_SECRET || 'flashdrop-loja-bot-secret';
+const BACKEND_URL = process.env.BACKEND_URL || 'https://flashdrop-backend-production.up.railway.app';
 
 // Tempo de inatividade (sem enviar mensagem) apos o qual uma loja "hiberna":
 // fecha o Chrome/Puppeteer daquela loja para liberar memoria, mas mantem a
@@ -133,6 +134,20 @@ async function startClient(lojaId) {
     console.log(`[LOJA BOT] Loja ${lojaId} conectada - ${inst.phone}`);
     const waiters = inst.waiters.splice(0, inst.waiters.length);
     waiters.forEach(w => w.resolve());
+  });
+
+  // Cliente respondeu SAIR: para de receber as mensagens de clientes da loja (Premium do backend)
+  client.on('message', async (msg) => {
+    try {
+      if (!isCurrent() || !msg || msg.fromMe || !msg.from || msg.from.endsWith('@g.us')) return;
+      const corpo = String(msg.body || '').trim().toUpperCase().replace(/[^A-Z]/g, '');
+      if (corpo !== 'SAIR') return;
+      let phone = msg.from.split('@')[0];
+      try { const ct = await msg.getContact(); if (ct && ct.number) phone = ct.number; } catch (eC) {}
+      const r = await fetch(BACKEND_URL + '/msg-clientes/sair', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-bot-secret': BOT_SECRET }, body: JSON.stringify({ lojaId, phone }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.clientes > 0) await msg.reply('Pronto! Você não vai mais receber essas mensagens. 👍');
+    } catch (e) { console.error(`[LOJA BOT] SAIR loja ${lojaId}:`, e.message); }
   });
 
   client.on('disconnected', async (reason) => {
