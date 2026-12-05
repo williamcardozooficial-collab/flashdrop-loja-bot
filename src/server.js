@@ -408,7 +408,10 @@ app.post('/api/send-message', auth, async (req, res) => {
     // a mensagem pro destinatario errado. Aqui e sempre Brasil, entao completamos o
     // codigo do pais quando ele nao vier junto (e nao mexemos se ja vier com 55 ou mais).
     const numBR = (numClean.length === 10 || numClean.length === 11) ? ('55' + numClean) : numClean;
-    const numId = await inst.client.getNumberId(numBR);
+    let numId = await inst.client.getNumberId(numBR);
+    // Conta antiga registrada SEM o 9 (antes do nono digito): com 9 nao acha; tenta sem o 9 (e o contrario)
+    if (numId == null && numBR.length === 13 && numBR.startsWith('55') && numBR[4] === '9') numId = await inst.client.getNumberId(numBR.slice(0, 4) + numBR.slice(5));
+    else if (numId == null && numBR.length === 12 && numBR.startsWith('55') && /[6-9]/.test(numBR[4])) numId = await inst.client.getNumberId(numBR.slice(0, 4) + '9' + numBR.slice(4));
     if (numId == null) return res.status(404).json({ error: 'Numero nao encontrado no WhatsApp' });
     // Opcional: "qr" = texto (ex: Pix copia e cola) que vira imagem de QR Code, enviada com "message" de legenda
     if (req.body.qr) {
